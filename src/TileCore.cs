@@ -25,6 +25,7 @@ namespace TileMosaic
         public int[] ColumnWidths;
         public List<FrameCrop> Frames=new List<FrameCrop>();
         public int CycleMinutes=15;
+        public int ShuffleSeed;
         public TileBinding DefaultBinding;
         public Dictionary<Point, TileBinding> TileBindings = new Dictionary<Point, TileBinding>();
         public FreeTileLayout FreeLayout;
@@ -168,7 +169,7 @@ namespace TileMosaic
                 new XElement("Rows", Rows), new XElement("Wide", Wide), new XElement("LargeTiles", LargeTiles), new XElement("Gap", Gap),
                 new XElement("ColumnWidths",ColumnWidths==null?"":string.Join(",",ColumnWidths)),
                 DefaultBinding == null ? null : DefaultBinding.Xml("DefaultBinding"),
-                new XElement("CycleMinutes",CycleMinutes),new XElement("Frames",Frames.Select(f=>f.Xml())),
+                new XElement("ShuffleSeed", ShuffleSeed), new XElement("CycleMinutes",CycleMinutes),new XElement("Frames",Frames.Select(f=>f.Xml())),
                 new XElement("TileBindings", TileBindings.OrderBy(link => link.Key.Y).ThenBy(link => link.Key.X).Select(link =>
                 {
                     var element = link.Value.Xml("Tile");
@@ -193,6 +194,7 @@ namespace TileMosaic
             string widths=(string)x.Element("ColumnWidths");
             if(!string.IsNullOrWhiteSpace(widths))p.ColumnWidths=widths.Split(',').Select(int.Parse).ToArray();
             p.DefaultBinding = TileBinding.Load(x.Element("DefaultBinding") ?? x.Element("Website"));
+            p.ShuffleSeed = (int?)x.Element("ShuffleSeed") ?? 0;
             p.CycleMinutes = (int?)x.Element("CycleMinutes") ?? 15;
             var tileBindings = x.Element("TileBindings") ?? x.Element("TileWebsites");
             if (tileBindings != null)
@@ -212,7 +214,12 @@ namespace TileMosaic
     {
         public static Bitmap Load(string path)
         {
-            using (var stream = File.OpenRead(path))
+            using (var stream = File.OpenRead(path)) return Load(stream, 8192);
+        }
+
+        internal static Bitmap Load(Stream stream, int limit)
+        {
+            stream.Position = 0;
             using (var image = Image.FromStream(stream, true, true))
             {
                 if ((long)image.Width * image.Height > 120000000) throw new InvalidDataException(UiText.Get("图片超过 1.2 亿像素，请先缩小图片。"));
@@ -224,7 +231,7 @@ namespace TileMosaic
                         RotateFlipType.Rotate90FlipX, RotateFlipType.Rotate90FlipNone, RotateFlipType.Rotate270FlipX, RotateFlipType.Rotate270FlipNone };
                     if (orientation > 0 && orientation < transforms.Length) image.RotateFlip(transforms[orientation]);
                 }
-                double factor = Math.Min(1.0, 8192.0 / Math.Max(image.Width, image.Height));
+                double factor = Math.Min(1.0, (double)limit / Math.Max(image.Width, image.Height));
                 var result = new Bitmap(Math.Max(1, (int)(image.Width * factor)), Math.Max(1, (int)(image.Height * factor)), PixelFormat.Format32bppArgb);
                 using (var g = Graphics.FromImage(result)) { Quality(g); g.DrawImage(image, new Rectangle(0, 0, result.Width, result.Height)); }
                 return result;
@@ -394,10 +401,16 @@ namespace TileMosaic
         public static Project Generate(Project settings, IList<Bitmap> sources, string root)
         {
             if(sources==null || sources.Count==0)throw new InvalidDataException(UiText.Get("请先添加图片。"));
-            Bitmap source=sources[0];
+            return GenerateFrames(settings, sources.Count, i => sources[i], root, null, false);
+        }
+
+        internal static Project GenerateFrames(Project settings, int count, Func<int, Bitmap> load,
+            string root, IProgress<int> progress, bool ownsImages = true)
+        {
+            if (count < 1) throw new InvalidDataException(UiText.Get("请先添加图片。"));
             Project p = settings.Copy();
             if(p.Frames.Count==0)p.Frames.Add(new FrameCrop{Name=p.Name,Zoom=p.Zoom,PanX=p.PanX,PanY=p.PanY});
-            if(p.Frames.Count!=sources.Count)throw new InvalidDataException(UiText.Get("图片与裁剪参数数量不一致。"));
+            if(p.Frames.Count!=count)throw new InvalidDataException(UiText.Get("图片与裁剪参数数量不一致。"));
             p.Id = Guid.NewGuid().ToString("N"); p.Revision = 1; p.Validate();
             Directory.CreateDirectory(root);
             string final = Path.Combine(Path.GetFullPath(root), p.Id);
@@ -406,50 +419,24 @@ namespace TileMosaic
             try
             {
                 p.DirectoryPath = final;
-                source.Save(Path.Combine(stage, "source.png"), ImageFormat.Png);
-                for(int frame=1;frame<sources.Count;frame++)sources[frame].Save(Path.Combine(stage,"source"+frame.ToString("D3")+".png"),ImageFormat.Png);
                 string payload = Path.Combine(stage, "Package");
                 string assets = Path.Combine(payload, "Assets"); Directory.CreateDirectory(assets);
                 p.Zoom=p.Frames[0].Zoom;p.PanX=p.Frames[0].PanX;p.PanY=p.Frames[0].PanY;
-                RectangleF total = Images.Crop(source.Size, p);
-                Images.Save(source, total, 50, 50, Path.Combine(assets, "Store.png"), true);
                 var applications = new XElement(ns + "Applications");
-                for (int i = 0; i < p.TileCount; i++)
+                for (int frame = 0; frame < count; frame++)
                 {
-                    var key = p.TileKeyAt(i);
-                    var shape = p.ShapeAt(key);
-                    string id = "Tile" + (i + 1).ToString("D3");
-                    RectangleF crop = Images.TileCrop(source.Size, p, key);
-                    foreach (int size in new[] { 44, 71, 150, 310 })
-                        Images.Save(source, crop, size, size, Path.Combine(assets, id + "-" + size + ".png"), true);
-                    bool wideLogo = shape != TileShape.Medium;
-                    if (wideLogo) Images.Save(source, crop, 310, 150, Path.Combine(assets, id + "-Wide.png"), shape == TileShape.Large);
-                    var tile = new XElement(uap + "DefaultTile", new XAttribute("ShortName", Project.TileDisplayName), new XAttribute("Square71x71Logo", "Assets\\" + id + "-71.png"));
-                    if (wideLogo) tile.Add(new XAttribute("Wide310x150Logo", "Assets\\" + id + "-Wide.png"),new XAttribute("Square310x310Logo", "Assets\\" + id + "-310.png"));
-                    if(p.ShowNames)
+                    var photo = load(frame);
+                    try
                     {
-                        var show=new XElement(uap+"ShowNameOnTiles",new XElement(uap+"ShowOn",new XAttribute("Tile","square150x150Logo")));
-                        if(wideLogo)show.Add(new XElement(uap+"ShowOn",new XAttribute("Tile","wide310x150Logo")),new XElement(uap+"ShowOn",new XAttribute("Tile","square310x310Logo")));
-                        tile.Add(show);
+                        var name = frame == 0 ? "source.png" : "source" + frame.ToString("D3") + ".png";
+                        photo.Save(Path.Combine(stage, name), ImageFormat.Png);
+                        if (frame == 0) AddBaseAssets(p, photo, assets, applications);
+                        else AddRotationAssets(p, photo, assets, frame);
+                        if (progress != null) progress.Report(frame + 1);
                     }
-                    applications.Add(new XElement(ns + "Application", new XAttribute("Id", id),
-                        new XElement(uap + "VisualElements", new XAttribute("DisplayName", Project.TileDisplayName), new XAttribute("Description", Project.TileDisplayName), new XAttribute("AppListEntry", "none"),
-                            new XAttribute("BackgroundColor", "transparent"), new XAttribute("Square150x150Logo", "Assets\\" + id + "-150.png"),
-                            new XAttribute("Square44x44Logo", "Assets\\" + id + "-44.png"), tile)));
+                    finally { if (ownsImages) photo.Dispose(); }
                 }
-                for(int frame=0;frame<sources.Count;frame++)
-                {
-                    Project fp=p.Copy();fp.Zoom=p.Frames[frame].Zoom;fp.PanX=p.Frames[frame].PanX;fp.PanY=p.Frames[frame].PanY;
-                    for (int i = 0; i < p.TileCount; i++)
-                    {
-                        var key = p.TileKeyAt(i);
-                        var shape = p.ShapeAt(key);
-                        string id="F"+frame.ToString("D3")+"-Tile"+(i+1).ToString("D3");
-                        var crop=Images.TileCrop(sources[frame].Size,fp,key);
-                        foreach(int size in new[]{150,310})Images.Save(sources[frame],crop,size,size,Path.Combine(assets,id+"-"+size+".png"),true);
-                        if (shape != TileShape.Medium) Images.Save(sources[frame], crop, 310, 150, Path.Combine(assets, id+"-Wide.png"), shape == TileShape.Large);
-                    }
-                }
+                // Manifest follows the streamed image export.
                 var manifest = new XDocument(new XDeclaration("1.0", "utf-8", null), new XElement(ns + "Package", new XAttribute(XNamespace.Xmlns + "uap", uap),
                     new XAttribute("IgnorableNamespaces", "uap"), new XElement(ns + "Identity", new XAttribute("Name", p.PackageName),
                         new XAttribute("Publisher", Publisher), new XAttribute("Version", "1.0.0." + p.Revision), new XAttribute("ProcessorArchitecture", "neutral")),
@@ -471,6 +458,49 @@ namespace TileMosaic
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
                 throw;
+            }
+        }
+
+        static void AddBaseAssets(Project p, Bitmap source, string assets, XElement applications)
+        {
+            RectangleF total = Images.Crop(source.Size, p);
+            Images.Save(source, total, 50, 50, Path.Combine(assets, "Store.png"), true);
+            for (int i = 0; i < p.TileCount; i++)
+            {
+                var key = p.TileKeyAt(i);
+                var shape = p.ShapeAt(key);
+                string id = "Tile" + (i + 1).ToString("D3");
+                RectangleF crop = Images.TileCrop(source.Size, p, key);
+                foreach (int size in new[] { 44, 71, 150, 310 })
+                    Images.Save(source, crop, size, size, Path.Combine(assets, id + "-" + size + ".png"), true);
+                bool wideLogo = shape != TileShape.Medium;
+                if (wideLogo) Images.Save(source, crop, 310, 150, Path.Combine(assets, id + "-Wide.png"), shape == TileShape.Large);
+                var tile = new XElement(uap + "DefaultTile", new XAttribute("ShortName", Project.TileDisplayName), new XAttribute("Square71x71Logo", "Assets\\" + id + "-71.png"));
+                if (wideLogo) tile.Add(new XAttribute("Wide310x150Logo", "Assets\\" + id + "-Wide.png"),new XAttribute("Square310x310Logo", "Assets\\" + id + "-310.png"));
+                if(p.ShowNames)
+                {
+                    var show=new XElement(uap+"ShowNameOnTiles",new XElement(uap+"ShowOn",new XAttribute("Tile","square150x150Logo")));
+                    if(wideLogo)show.Add(new XElement(uap+"ShowOn",new XAttribute("Tile","wide310x150Logo")),new XElement(uap+"ShowOn",new XAttribute("Tile","square310x310Logo")));
+                    tile.Add(show);
+                }
+                applications.Add(new XElement(ns + "Application", new XAttribute("Id", id),
+                    new XElement(uap + "VisualElements", new XAttribute("DisplayName", Project.TileDisplayName), new XAttribute("Description", Project.TileDisplayName), new XAttribute("AppListEntry", "none"),
+                        new XAttribute("BackgroundColor", "transparent"), new XAttribute("Square150x150Logo", "Assets\\" + id + "-150.png"),
+                        new XAttribute("Square44x44Logo", "Assets\\" + id + "-44.png"), tile)));
+            }
+        }
+
+        static void AddRotationAssets(Project p, Bitmap source, string assets, int frame)
+        {
+            Project fp=p.Copy();fp.Zoom=p.Frames[frame].Zoom;fp.PanX=p.Frames[frame].PanX;fp.PanY=p.Frames[frame].PanY;
+            for (int i = 0; i < p.TileCount; i++)
+            {
+                var key = p.TileKeyAt(i);
+                var shape = p.ShapeAt(key);
+                string id="F"+frame.ToString("D3")+"-Tile"+(i+1).ToString("D3");
+                var crop=Images.TileCrop(source.Size,fp,key);
+                foreach(int size in new[]{150,310})Images.Save(source,crop,size,size,Path.Combine(assets,id+"-"+size+".png"),true);
+                if (shape != TileShape.Medium) Images.Save(source, crop, 310, 150, Path.Combine(assets, id+"-Wide.png"), shape == TileShape.Large);
             }
         }
     }

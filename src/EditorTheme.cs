@@ -7,16 +7,58 @@ namespace TileMosaic
 {
     internal static class EditorTheme
     {
-        public static readonly Color Surface = Color.White;
-        public static readonly Color Workspace = Color.FromArgb(233, 239, 249);
-        public static readonly Color EmptyTile = Color.FromArgb(242, 246, 252);
-        public static readonly Color Line = Color.FromArgb(205, 215, 231);
-        public static readonly Color Ink = Color.FromArgb(23, 38, 64);
-        public static readonly Color Muted = Color.FromArgb(78, 95, 120);
-        public static readonly Color Accent = Color.FromArgb(40, 85, 201);
-        public static readonly Color AccentHover = Color.FromArgb(29, 66, 166);
-        public static readonly Color Selection = Color.FromArgb(222, 232, 255);
-        public static readonly Color SelectionOutline = Color.FromArgb(91, 125, 221);
+        internal static bool Dark { get; private set; }
+        static EditorTheme() { LoadPalette(); }
+        public static Color Surface { get; private set; }
+        public static Color Workspace { get; private set; }
+        public static Color EmptyTile { get; private set; }
+        public static Color Line { get; private set; }
+        public static Color Ink { get; private set; }
+        public static Color Muted { get; private set; }
+        public static Color Accent { get; private set; }
+        public static Color AccentHover { get; private set; }
+        public static Color Selection { get; private set; }
+        public static Color SelectionOutline { get; private set; }
+
+        internal static void LoadPalette()
+        {
+            try
+            {
+                object light = Microsoft.Win32.Registry.GetValue(
+                    @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    "AppsUseLightTheme", 1);
+                Dark = object.Equals(light, 0);
+            }
+            catch (System.Security.SecurityException) { Dark = false; }
+            catch (UnauthorizedAccessException) { Dark = false; }
+            SetPalette(Dark);
+        }
+
+        internal static void SetPalette(bool dark)
+        {
+            Dark = dark;
+            Surface = Dark ? Color.FromArgb(30, 35, 46) : Color.White;
+            Workspace = Dark ? Color.FromArgb(20, 24, 34) : Color.FromArgb(233, 239, 249);
+            EmptyTile = Dark ? Color.FromArgb(39, 46, 60) : Color.FromArgb(242, 246, 252);
+            Line = Dark ? Color.FromArgb(68, 81, 103) : Color.FromArgb(205, 215, 231);
+            Ink = Dark ? Color.FromArgb(234, 240, 253) : Color.FromArgb(23, 38, 64);
+            Muted = Dark ? Color.FromArgb(180, 195, 218) : Color.FromArgb(78, 95, 120);
+            Accent = Dark ? Color.FromArgb(48, 90, 192) : Color.FromArgb(40, 85, 201);
+            AccentHover = Dark ? Color.FromArgb(61, 107, 217) : Color.FromArgb(29, 66, 166);
+            Selection = Dark ? Color.FromArgb(48, 67, 103) : Color.FromArgb(222, 232, 255);
+            SelectionOutline = Dark ? Color.FromArgb(125, 174, 255) : Color.FromArgb(91, 125, 221);
+        }
+
+        internal static void Apply(Control control)
+        {
+            var text = control is TextBoxBase || control is NumericUpDown || control is ComboBox || control is ListBox;
+            control.ForeColor = control is Label ? Muted : Ink;
+            if (control is GenieCanvas) control.BackColor = Workspace;
+            else if (text || control is FieldFrame) control.BackColor = EmptyTile;
+            else if (!(control is Label)) control.BackColor = Surface;
+            if (control is GenieCanvas) return;
+            foreach (Control child in control.Controls) Apply(child);
+        }
 
         public static GraphicsPath RoundedRectangle(RectangleF bounds, float radius)
         {
@@ -28,6 +70,43 @@ namespace TileMosaic
             path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
             path.CloseFigure();
             return path;
+        }
+    }
+
+    internal sealed class FieldFrame : Panel
+    {
+        bool hovered;
+        public FieldFrame()
+        {
+            DoubleBuffered = true;
+            ResizeRedraw = true;
+            BackColor = EditorTheme.EmptyTile;
+            Padding = new Padding(6, 4, 6, 4);
+        }
+
+        protected override void OnControlAdded(ControlEventArgs e)
+        {
+            base.OnControlAdded(e);
+            e.Control.Enter += delegate { Invalidate(); };
+            e.Control.Leave += delegate { Invalidate(); };
+            e.Control.MouseEnter += delegate { hovered = true; Invalidate(); };
+            e.Control.MouseLeave += delegate { hovered = false; Invalidate(); };
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Width < 6 || Height < 6) return;
+            e.Graphics.Clear(EditorTheme.Surface);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = EditorTheme.RoundedRectangle(new RectangleF(1, 1, Width - 3, Height - 3),
+                Math.Min(8 * e.Graphics.DpiX / 96, Height / 2 - 2)))
+            using (var fill = new SolidBrush(BackColor))
+            using (var outline = new Pen(ContainsFocus || hovered ? EditorTheme.SelectionOutline : EditorTheme.Line,
+                ContainsFocus ? 2 : 1))
+            {
+                e.Graphics.FillPath(fill, path);
+                e.Graphics.DrawPath(outline, path);
+            }
         }
     }
 

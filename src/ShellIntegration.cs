@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
@@ -19,16 +18,33 @@ namespace TileMosaic
         internal static async Task<bool> InitializeRotation(string family, bool renewOnly)
         {
             using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45)))
+            {
+                // On Windows 10 a second request may reach a service that is still
+                // shutting down. Reconnect only on transport failure, within one deadline.
+                for (int attempt = 0; ; attempt++)
+                {
+                    bool? result = await RequestRotation(family, renewOnly, timeout.Token);
+                    if (result.HasValue) return result.Value;
+                    if (attempt == 2)
+                        throw new InvalidOperationException("Rotation service: " + AppServiceResponseStatus.Failure);
+                    await Task.Delay(attempt == 0 ? 500 : 1500, timeout.Token);
+                }
+            }
+        }
+
+        static async Task<bool?> RequestRotation(string family, bool renewOnly, CancellationToken token)
+        {
             using (var connection = new AppServiceConnection())
             {
                 connection.PackageFamilyName = family;
                 connection.AppServiceName = TileRuntime.RotationServiceName;
-                var status = await WaitForOperation(connection.OpenAsync(), timeout.Token);
+                var status = await WaitForOperation(connection.OpenAsync(), token);
                 if (status != AppServiceConnectionStatus.Success)
                     throw new InvalidOperationException("Rotation service: " + status);
                 var request = new ValueSet();
                 if (renewOnly) request.Add("renewOnly", true);
-                var response = await WaitForOperation(connection.SendMessageAsync(request), timeout.Token);
+                var response = await WaitForOperation(connection.SendMessageAsync(request), token);
+                if (response.Status == AppServiceResponseStatus.Failure) return null;
                 if (response.Status != AppServiceResponseStatus.Success)
                     throw new InvalidOperationException("Rotation service: " + response.Status);
                 var message = response.Message;
@@ -101,53 +117,26 @@ namespace TileMosaic
         }
         public static Task<string> Family(Project p)
         { p.Validate(); return PowerShell("(Get-AppxPackage -Name " + Quote(p.PackageName) + ").PackageFamilyName"); }
-        public static Task<string> Uninstall(Project p)
+        public static async Task<string> Uninstall(Project p)
         {
             p.Validate();
             // All generated packages use the same manifest publisher (CN=TileMosaic.Local).
             // Its publisher ID is stable even if Windows already removed the package.
             StartPinning.RemovePins(p, p.PackageName + "_xybhvjrwh6328");
+            return await RemovePackage(p);
+        }
+
+        internal static Task<string> RollbackInstall(Project p, string family)
+        {
+            p.Validate();
+            try { StartPinning.RemovePins(p, family); }
+            catch (Exception error) { Trace.WriteLine(error); }
+            return RemovePackage(p);
+        }
+
+        static Task<string> RemovePackage(Project p)
+        {
             return PowerShell("Get-AppxPackage -Name " + Quote(p.PackageName) + " | ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName -ErrorAction Stop }");
-        }
-        public static void Open(string path) { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
-        public static void ShowApp(string family)
-        {
-            // AppsFolder contains the real app entries and exposes ExplorerPatcher's pin command.
-            Process.Start(new ProcessStartInfo("explorer.exe", "shell:AppsFolder") { UseShellExecute = true });
-        }
-        public static int RequestPin(Project p, string family)
-        {
-            if (string.IsNullOrWhiteSpace(family)) throw new InvalidOperationException("请先安装此作品。");
-            object shell = null, folder = null; int submitted = 0;
-            try
-            {
-                shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
-                dynamic sh = shell; folder = sh.NameSpace("shell:AppsFolder"); dynamic f = folder;
-                for (int i = 1; i <= p.TileCount; i++)
-                {
-                    object item = null, verbs = null;
-                    try
-                    {
-                        item = f.ParseName(family + "!Tile" + i.ToString("D3")); if (item == null) continue;
-                        dynamic it = item; verbs = it.Verbs(); dynamic list = verbs;
-                        for (int j = 0; j < list.Count; j++)
-                        {
-                            object verb = list.Item(j);
-                            try
-                            {
-                                dynamic v = verb; string name = ((string)v.Name).Replace("&", "").Trim();
-                                bool isPin = (name.Contains("固定到") && (name.Contains("开始") || name.Contains("Start"))) ||
-                                    name.Equals("Pin to Start", StringComparison.OrdinalIgnoreCase) || name.Equals("Pin to Start Menu", StringComparison.OrdinalIgnoreCase);
-                                if (isPin && !name.Contains("取消") && !name.StartsWith("Unpin", StringComparison.OrdinalIgnoreCase)) { v.DoIt(); submitted++; break; }
-                            }
-                            finally { if (verb != null) Marshal.FinalReleaseComObject(verb); }
-                        }
-                    }
-                    finally { if (verbs != null) Marshal.FinalReleaseComObject(verbs); if (item != null) Marshal.FinalReleaseComObject(item); }
-                }
-            }
-            finally { if (folder != null) Marshal.FinalReleaseComObject(folder); if (shell != null) Marshal.FinalReleaseComObject(shell); }
-            return submitted;
         }
     }
 }

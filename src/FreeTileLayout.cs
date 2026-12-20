@@ -89,7 +89,21 @@ namespace TileMosaic
 
         internal bool CanMove(int index, Point position)
         {
-            var bounds = new Rectangle(position, Cells(tiles[index].Shape));
+            return Fits(index, position, tiles[index].Shape);
+        }
+
+        internal bool TryResize(int index, TileShape shape)
+        {
+            var tile = tiles[index];
+            if (!Fits(index, tile.Position, shape)) return false;
+            tile.Shape = shape;
+            tiles[index] = tile;
+            return true;
+        }
+
+        bool Fits(int index, Point position, TileShape shape)
+        {
+            var bounds = new Rectangle(position, Cells(shape));
             if (bounds.Left < 0 || bounds.Left > Columns - bounds.Width ||
                 bounds.Top < 0 || bounds.Top > MaxRows - bounds.Height) return false;
             for (int i = 0; i < Count; i++)

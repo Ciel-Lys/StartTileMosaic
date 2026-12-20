@@ -31,6 +31,7 @@ namespace TileMosaic
             }
             new XElement("TileLaunch",
                 new XElement("Editor", editor),
+                new XElement("English", UiText.English),
                 project.DefaultBinding == null ? null : project.DefaultBinding.Xml("DefaultBinding"),
                 new XElement("TileBindings", Enumerable.Range(0, project.TileCount).Select(index =>
                 {
@@ -46,9 +47,11 @@ namespace TileMosaic
 
         internal static int Open(string[] args)
         {
+            bool english = false;
             try
             {
                 var config = XElement.Load(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, Configuration));
+                english = (bool?)config.Element("English") ?? false;
                 var overrides = config.Element("TileBindings") ?? config.Element("TileWebsites");
                 var selected = overrides != null && args.Length > 0
                     ? overrides.Elements("Tile").FirstOrDefault(tile => (string)tile.Attribute("Id") == args[0]) : null;
@@ -63,7 +66,9 @@ namespace TileMosaic
                 {
                     string path;
                     if (!TileBinding.TryFilePath(binding == null ? (string)config.Element("Editor") : binding.Target, out path) ||
-                        !File.Exists(path)) return 1;
+                        !File.Exists(path))
+                        throw new FileNotFoundException((english ? "File not found. Pin the tile again with the new location." :
+                            "找不到文件，请选择新位置后重新固定磁贴。") + Environment.NewLine + path);
                     if (binding == null && !string.Equals(Path.GetFileName(path), "TileGenie.exe", StringComparison.OrdinalIgnoreCase))
                         return 1;
                     using (Process.Start(new ProcessStartInfo(path) {
@@ -81,7 +86,12 @@ namespace TileMosaic
                 }
                 return 0;
             }
-            catch (Exception) { return 1; }
+            catch (Exception error)
+            {
+                System.Windows.Forms.MessageBox.Show(error.Message, "TileGenie",
+                    System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Warning);
+                return 1;
+            }
         }
     }
 }
